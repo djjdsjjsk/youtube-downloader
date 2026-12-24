@@ -2,6 +2,8 @@ import base64
 import os
 import re
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -10,9 +12,26 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-MAX_BYTES = 50 * 1024 * 1024  # 50 MB Telegram Bot API limit
+PORT = int(os.environ.get("PORT", "10000"))
+MAX_BYTES = 50 * 1024 * 1024
 
 YT_REGEX = re.compile(r"(https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+)")
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
 def extract_video_id(url: str) -> str | None:
@@ -81,7 +100,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     url = match.group(1)
-    status_msg = await update.message.reply_text("Fetching video details...")
+    await update.message.reply_text("Fetching video details...")
 
     cookie_path = write_cookies_if_present()
     tmpdir = tempfile.mkdtemp(prefix="yt_")
@@ -143,7 +162,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await update.message.reply_text("Video file could not be downloaded.")
             return
 
-        # Fallback when yt-dlp is blocked (e.g., Please sign in)
         fallback = fetch_oembed_fallback(url)
         if fallback:
             msg = (
@@ -181,6 +199,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is missing.")
+    start_health_server()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
