@@ -12,6 +12,7 @@ from telegram.constants import ParseMode
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
 YT_REGEX = re.compile(r"(https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/\S+)")
@@ -42,7 +43,7 @@ def extract_video_id(url: str) -> str | None:
     if "youtube.com" in host:
         if parsed.path == "/watch":
             return parse_qs(parsed.query).get("v", [None])[0]
-        for prefix in ("/shorts/", "/embed/", "/v/"):
+        for prefix in ("/shorts/", "/embed/", "/v/", "/live/"):
             if parsed.path.startswith(prefix):
                 return parsed.path[len(prefix) :].split("/")[0] or None
     return None
@@ -68,23 +69,23 @@ def pick_best_thumbnail(vid: str | None) -> str | None:
     return candidates[-1]
 
 
-def extract_json_object_after(text: str, marker: str) -> dict | None:
+def extract_json_after(text: str, marker: str) -> dict | None:
     idx = text.find(marker)
     if idx == -1:
         return None
-    brace_start = text.find("{", idx)
-    if brace_start == -1:
+    start = text.find("{", idx)
+    if start == -1:
         return None
     depth = 0
     in_str = False
-    escape = False
-    for i in range(brace_start, len(text)):
+    esc = False
+    for i in range(start, len(text)):
         ch = text[i]
         if in_str:
-            if escape:
-                escape = False
+            if esc:
+                esc = False
             elif ch == "\\":
-                escape = True
+                esc = True
             elif ch == '"':
                 in_str = False
         else:
@@ -96,80 +97,156 @@ def extract_json_object_after(text: str, marker: str) -> dict | None:
                 depth -= 1
                 if depth == 0:
                     try:
-                        return json.loads(text[brace_start : i + 1])
+                        return json.loads(text[start : i + 1])
                     except Exception:
                         return None
     return None
 
 
-def fetch_yt_metadata(url: str) -> dict:
-    vid = extract_video_id(url)
-    watch_url = f"https://www.youtube.com/watch?v={vid}" if vid else url
-
-    title = None
-    description = None
-
-    # 1. oEmbed API (title only, no channel needed)
+def fetch_from_data_api(vid: str) -> tuple[str | None, str | None]:
+    if not YOUTUBE_API_KEY:
+        return None, None
     try:
         r = requests.get(
-            "https://www.youtube.com/oembed",
-            params={"url": watch_url, "format": "json"},
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "snippet", "id": vid, "key": YOUTUBE_API_KEY},
             timeout=12,
         )
         if r.status_code == 200:
-            data = r.json()
-            title = (data.get("title") or "").strip() or None
+            items = r.json().get("items") or []
+            if items:
+                snippet = items[0].get("snippet") or {}
+                title = (snippet.get("title") or "").strip() or None
+                desc = (snippet.get("description") or "").strip() or None
+                return title, desc
     except Exception:
         pass
+    return None, None
 
-    # 2. Watch page HTML (player response + meta tags)
+
+def fetch_from_innertube(vid: str) -> tuple[str | None, str | None]:
     try:
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            ),
-            "Accept-Language": "en-US,en;q=0.9",
-            "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+417",
-        }
-        r = requests.get(watch_url, headers=headers, timeout=15)
+        r = requests.post(
+            "https://www.youtube.com/youtubei/v1/player",
+            params={"prettyPrint": "false"},
+            json={
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "19.29.37",
+                        "androidSdkVersion": 34,
+                        "hl": "en",
+                        "gl": "US",
+                    }
+                },
+                "videoId": vid,
+            },
+            headers={"User-Agent": "com.google.android.youtube/19.29.37 (Linux; U; Android 14)"},
+            timeout=15,
+        )
         if r.status_code == 200:
+            data = r.json()
+            vd = data.get("videoDetails") or {}
+            title = (vd.get("title") or "").strip() or None
+            desc = (vd.get("shortDescription") or "").strip() or None
+            return title, desc
+    except Exception:
+        pass
+    return None, None
+
+
+def fetch_from_html(vid: str) -> tuple[str | None, str | None]:
+    title = None
+    desc = None
+    urls = [
+        f"https://m.youtube.com/watch?v={vid}&hl=en",
+        f"https://www.youtube.com/watch?v={vid}&hl=en",
+    ]
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+417; SOCS=CAESEwgDEgk0ODE3Nzk3MosSGQoAMAFIAWICaen",
+    }
+    for u in urls:
+        try:
+            r = requests.get(u, headers=headers, timeout=15)
+            if r.status_code != 200:
+                continue
             text = r.text
 
-            pdata = extract_json_object_after(text, "ytInitialPlayerResponse")
+            pdata = extract_json_after(text, "ytInitialPlayerResponse")
             if pdata:
-                vdetails = pdata.get("videoDetails") or {}
-                if vdetails.get("title"):
-                    title = str(vdetails["title"]).strip()
-                if vdetails.get("shortDescription"):
-                    description = str(vdetails["shortDescription"]).strip()
+                vd = pdata.get("videoDetails") or {}
+                if not title and vd.get("title"):
+                    title = str(vd["title"]).strip()
+                if not desc and vd.get("shortDescription"):
+                    desc = str(vd["shortDescription"]).strip()
 
-            if not title:
-                m_t = re.search(r'<meta\s+name="title"\s+content="([^"]*)"', text)
-                if m_t:
-                    title = html.unescape(m_t.group(1)).strip()
+            if not desc:
+                m = re.search(r'"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"', text)
+                if m:
+                    try:
+                        desc = json.loads(f'"{m.group(1)}"').strip()
+                    except Exception:
+                        pass
 
-            if not description:
-                m_d = re.search(
+            if not desc:
+                m = re.search(
                     r'<meta\s+(?:name="description"|property="og:description")\s+content="([^"]*)"',
                     text,
                 )
-                if m_d:
-                    description = html.unescape(m_d.group(1)).strip()
-    except Exception:
-        pass
+                if m:
+                    desc = html.unescape(m.group(1)).strip()
 
-    if not title:
-        title = vid or "Untitled"
+            if not title:
+                m = re.search(r'<meta\s+name="title"\s+content="([^"]*)"', text)
+                if m:
+                    title = html.unescape(m.group(1)).strip()
 
-    if not description:
-        description = "Description not available."
+            if title and desc:
+                break
+        except Exception:
+            continue
+    return title, desc
 
-    thumb = pick_best_thumbnail(vid)
+
+def fetch_yt_metadata(url: str) -> dict:
+    vid = extract_video_id(url)
+    title = None
+    description = None
+
+    if vid:
+        title, description = fetch_from_data_api(vid)
+
+        if not title or not description:
+            it_title, it_desc = fetch_from_innertube(vid)
+            title = title or it_title
+            description = description or it_desc
+
+        if not title or not description:
+            h_title, h_desc = fetch_from_html(vid)
+            title = title or h_title
+            description = description or h_desc
+
+        if not title:
+            try:
+                r = requests.get(
+                    "https://www.youtube.com/oembed",
+                    params={"url": f"https://www.youtube.com/watch?v={vid}", "format": "json"},
+                    timeout=10,
+                )
+                if r.status_code == 200:
+                    title = (r.json().get("title") or "").strip() or None
+            except Exception:
+                pass
+
     return {
-        "title": title,
-        "description": description,
-        "thumbnail": thumb,
+        "title": title or (vid or "Untitled"),
+        "description": description or "Description not available.",
+        "thumbnail": pick_best_thumbnail(vid),
     }
 
 
@@ -190,17 +267,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text("Fetching details...")
 
     meta = fetch_yt_metadata(url)
-    title_escaped = html.escape(meta["title"])
+    title_esc = html.escape(meta["title"])
     desc_raw = meta["description"]
-    desc_escaped = html.escape(desc_raw)
 
-    caption = f"<b>Title:</b> <code>{title_escaped}</code>\n\n<b>Description:</b>\n{desc_escaped}"
-    if len(caption) > 1024:
-        max_desc_len = max(100, 1024 - len(f"<b>Title:</b> <code>{title_escaped}</code>\n\n<b>Description:</b>\n...") - 10)
-        caption = (
-            f"<b>Title:</b> <code>{title_escaped}</code>\n\n"
-            f"<b>Description:</b>\n{html.escape(desc_raw[:max_desc_len])}..."
-        )
+    prefix = f"<b>Title:</b> <code>{title_esc}</code>\n\n<b>Description:</b>\n"
+    avail = max(80, 1024 - len(prefix) - 10)
+    desc_cap = desc_raw if len(desc_raw) <= avail else (desc_raw[:avail] + "...")
+    caption = prefix + html.escape(desc_cap)
 
     if meta["thumbnail"]:
         try:
@@ -209,17 +282,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 caption=caption,
                 parse_mode=ParseMode.HTML,
             )
-            if len(desc_raw) > 700:
-                await update.message.reply_text(
-                    f"<b>Description:</b>\n{html.escape(desc_raw[:4000])}",
-                    parse_mode=ParseMode.HTML,
-                )
+            if len(desc_raw) > avail:
+                for i in range(0, len(desc_raw), 3800):
+                    chunk = html.escape(desc_raw[i : i + 3800])
+                    await update.message.reply_text(f"<b>Description:</b>\n{chunk}", parse_mode=ParseMode.HTML)
             return
         except Exception:
             pass
 
     await update.message.reply_text(
-        f"<b>Title:</b> <code>{title_escaped}</code>\n\n<b>Description:</b>\n{html.escape(desc_raw[:3800])}",
+        f"<b>Title:</b> <code>{title_esc}</code>\n\n<b>Description:</b>\n{html.escape(desc_raw[:3800])}",
         parse_mode=ParseMode.HTML,
     )
 
