@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 import requests
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
@@ -67,15 +68,48 @@ def pick_best_thumbnail(vid: str | None) -> str | None:
     return candidates[-1]
 
 
+def extract_json_object_after(text: str, marker: str) -> dict | None:
+    idx = text.find(marker)
+    if idx == -1:
+        return None
+    brace_start = text.find("{", idx)
+    if brace_start == -1:
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(brace_start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[brace_start : i + 1])
+                    except Exception:
+                        return None
+    return None
+
+
 def fetch_yt_metadata(url: str) -> dict:
     vid = extract_video_id(url)
     watch_url = f"https://www.youtube.com/watch?v={vid}" if vid else url
 
     title = None
-    author = None
     description = None
 
-    # 1. oEmbed API
+    # 1. oEmbed API (title only, no channel needed)
     try:
         r = requests.get(
             "https://www.youtube.com/oembed",
@@ -85,11 +119,10 @@ def fetch_yt_metadata(url: str) -> dict:
         if r.status_code == 200:
             data = r.json()
             title = (data.get("title") or "").strip() or None
-            author = (data.get("author_name") or "").strip() or None
     except Exception:
         pass
 
-    # 2. Watch page HTML (ytInitialPlayerResponse + meta tags)
+    # 2. Watch page HTML (player response + meta tags)
     try:
         headers = {
             "User-Agent": (
@@ -97,24 +130,19 @@ def fetch_yt_metadata(url: str) -> dict:
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             ),
             "Accept-Language": "en-US,en;q=0.9",
+            "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+417",
         }
         r = requests.get(watch_url, headers=headers, timeout=15)
         if r.status_code == 200:
             text = r.text
 
-            m_player = re.search(r"ytInitialPlayerResponse\s*=\s*(\{.+?\});", text)
-            if m_player:
-                try:
-                    pdata = json.loads(m_player.group(1))
-                    vdetails = pdata.get("videoDetails") or {}
-                    if vdetails.get("title"):
-                        title = vdetails["title"].strip()
-                    if vdetails.get("author"):
-                        author = vdetails["author"].strip()
-                    if vdetails.get("shortDescription"):
-                        description = vdetails["shortDescription"].strip()
-                except Exception:
-                    pass
+            pdata = extract_json_object_after(text, "ytInitialPlayerResponse")
+            if pdata:
+                vdetails = pdata.get("videoDetails") or {}
+                if vdetails.get("title"):
+                    title = str(vdetails["title"]).strip()
+                if vdetails.get("shortDescription"):
+                    description = str(vdetails["shortDescription"]).strip()
 
             if not title:
                 m_t = re.search(r'<meta\s+name="title"\s+content="([^"]*)"', text)
@@ -135,9 +163,7 @@ def fetch_yt_metadata(url: str) -> dict:
         title = vid or "Untitled"
 
     if not description:
-        description = f"Channel: {author}" if author else "Description not available."
-    elif author and f"Channel: {author}" not in description:
-        description = f"{description}\n\nChannel: {author}"
+        description = "Description not available."
 
     thumb = pick_best_thumbnail(vid)
     return {
@@ -149,7 +175,7 @@ def fetch_yt_metadata(url: str) -> dict:
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Send me any YouTube link and I will reply with its Full HD Thumbnail, Title, and Description."
+        "Send me any YouTube link and I will reply with its Full HD Thumbnail, copyable Title, and Description."
     )
 
 
@@ -164,24 +190,38 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text("Fetching details...")
 
     meta = fetch_yt_metadata(url)
-    title = meta["title"]
-    desc = meta["description"]
+    title_escaped = html.escape(meta["title"])
+    desc_raw = meta["description"]
+    desc_escaped = html.escape(desc_raw)
 
-    caption = f"Title: {title}\n\nDescription:\n{desc}"
+    caption = f"<b>Title:</b> <code>{title_escaped}</code>\n\n<b>Description:</b>\n{desc_escaped}"
     if len(caption) > 1024:
-        caption = caption[:1020] + "..."
+        max_desc_len = max(100, 1024 - len(f"<b>Title:</b> <code>{title_escaped}</code>\n\n<b>Description:</b>\n...") - 10)
+        caption = (
+            f"<b>Title:</b> <code>{title_escaped}</code>\n\n"
+            f"<b>Description:</b>\n{html.escape(desc_raw[:max_desc_len])}..."
+        )
 
     if meta["thumbnail"]:
         try:
-            await update.message.reply_photo(photo=meta["thumbnail"], caption=caption)
-            # अगर description लंबा था तो पूरा text अलग से भी भेज दो
-            if len(desc) > 750:
-                await update.message.reply_text(f"Full Description:\n{desc[:4000]}")
+            await update.message.reply_photo(
+                photo=meta["thumbnail"],
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+            if len(desc_raw) > 700:
+                await update.message.reply_text(
+                    f"<b>Description:</b>\n{html.escape(desc_raw[:4000])}",
+                    parse_mode=ParseMode.HTML,
+                )
             return
         except Exception:
             pass
 
-    await update.message.reply_text(f"Title: {title}\n\nDescription:\n{desc[:4000]}")
+    await update.message.reply_text(
+        f"<b>Title:</b> <code>{title_escaped}</code>\n\n<b>Description:</b>\n{html.escape(desc_raw[:3800])}",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 def main() -> None:
